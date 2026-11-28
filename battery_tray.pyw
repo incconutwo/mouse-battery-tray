@@ -36,6 +36,9 @@ from devices import (
     read_wlmouse_battery,
     find_razer,
     read_razer_battery,
+    find_pulsar,
+    read_pulsar_battery,
+    mark_pulsar_unsupported,
     BEKEN_DEVICE_NAMES,
 )
 from icon_drawer import get_icon_data
@@ -341,6 +344,11 @@ class BatteryTrayApp:
                 self.last_update_check_time = time.time()
                 self.check_for_updates(manual=False)
 
+            pl_path, pl_name = find_pulsar()
+            if pl_path:
+                self._handle_pulsar(pl_path, pl_name)
+                continue
+
             path, mode, model_name = find_device_path()
             if path:
                 self._handle_standard_device(path, mode, model_name)
@@ -374,6 +382,26 @@ class BatteryTrayApp:
                 self.status = "disconnected"
                 self.update_tray()
             time.sleep(5)
+
+    def _handle_pulsar(self, path, model_name: str):
+        """Poll a Pulsar dongle with the active status/power commands."""
+        self.current_model = model_name
+        state, battery, charging = read_pulsar_battery(path)
+        if state == "ok":
+            self._pulsar_answered = True
+            self.update_battery_level(battery, bool(charging))
+        elif state == "asleep":
+            # Mouse idle/off: keep the last known % on the icon.
+            self._pulsar_answered = True
+            if self.status in ("disconnected", "unknown"):
+                self.status = "connected"
+                self.update_tray()
+        elif not getattr(self, '_pulsar_answered', False):
+            # Only fall back if this dongle never spoke the protocol this session.
+            self._pulsar_failures = getattr(self, '_pulsar_failures', 0) + 1
+            if self._pulsar_failures >= 3:
+                mark_pulsar_unsupported(path)
+        time.sleep(10)
 
     def _handle_standard_device(self, path: str, mode: str, model_name: str):
         self.current_model = model_name

@@ -187,6 +187,105 @@ def read_wlmouse_battery(path: str) -> Tuple[Optional[int], Optional[bool]]:
     return None, None
 
 
+# =============================================================================
+# Pulsar 8K Dongle (active 17-byte command protocol, same family as Linux hid-kysona)
+# Frame: [0x08, cmd, 0 x14, checksum], checksum = (0x55 - sum(bytes 0..15)) & 0xff
+# STATUS (0x03) reply: byte 6 = mouse online (0 = asleep / off)
+# POWER  (0x04) reply: byte 6 = battery %, byte 7 = cable connected, bytes 8-9 = mV
+# =============================================================================
+PULSAR_ACTIVE_DEVICES = {
+    (0x3710, 0x5406): "Pulsar Mouse (8K Dongle)",
+}
+PULSAR_USAGE_PAGE = 0xff02
+PULSAR_CMD_STATUS = 0x03
+PULSAR_CMD_POWER = 0x04
+
+# (vid, pid) -> False once a dongle has repeatedly ignored the protocol; it then
+# falls back to the generic passive path in find_device_path().
+_pulsar_protocol_ok = {}
+
+
+def mark_pulsar_unsupported(path) -> None:
+    for d in hid.enumerate():
+        if d['path'] == path:
+            _pulsar_protocol_ok[(d['vendor_id'], d['product_id'])] = False
+            return
+
+
+def _pulsar_frame(cmd: int) -> List[int]:
+    buf = [0x08, cmd] + [0x00] * 14
+    buf.append((0x55 - sum(buf)) & 0xff)
+    return buf
+
+
+def _pulsar_query(dev, cmd: int, timeout: float = 0.3) -> Optional[List[int]]:
+    """Send one command and wait for its 17-byte reply. Returns None on no reply."""
+    # Drop stale input (e.g. 0x0a event frames) so we only see the reply to this command.
+    for _ in range(16):
+        try:
+            if not dev.read(17):
+                break
+        except OSError:
+            break
+    try:
+        dev.write(_pulsar_frame(cmd))
+    except OSError:
+        return None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            data = dev.read(17)
+        except OSError:
+            return None
+        if data:
+            d = list(data)
+            if (len(d) == 17 and d[0] == 0x08 and d[1] == cmd
+                    and d[16] == (0x55 - sum(d[:16])) & 0xff):
+                return d
+        time.sleep(0.005)
+    return None
+
+
+def find_pulsar() -> Tuple[Optional[str], Optional[str]]:
+    """Return (path, model_name) of the Pulsar dongle's command interface."""
+    for d in hid.enumerate():
+        key = (d['vendor_id'], d['product_id'])
+        if (key in PULSAR_ACTIVE_DEVICES and _pulsar_protocol_ok.get(key, True)
+                and d.get('usage_page') == PULSAR_USAGE_PAGE):
+            return d['path'], PULSAR_ACTIVE_DEVICES[key]
+    return None, None
+
+
+def read_pulsar_battery(path) -> Tuple[str, Optional[int], Optional[bool]]:
+    """Return (state, battery%, charging).
+
+    state: "ok"          -> battery and charging are valid
+           "asleep"      -> dongle answered but the mouse is asleep / off
+           "unsupported" -> dongle did not answer the protocol
+    """
+    try:
+        dev = hid.device()
+        dev.open_path(path.encode('utf-8') if isinstance(path, str) else path)
+        dev.set_nonblocking(True)
+    except OSError:
+        return "unsupported", None, None
+    try:
+        status = _pulsar_query(dev, PULSAR_CMD_STATUS)
+        if status is None:
+            return "unsupported", None, None
+        if status[6] != 1:
+            return "asleep", None, None
+        power = _pulsar_query(dev, PULSAR_CMD_POWER)
+        if power is None or power[6] > 100:
+            return "asleep", None, None
+        return "ok", power[6], power[7] == 1
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
 def find_device_path() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Scan HID devices for standard supported mice with prioritized endpoint matching."""
     p1_match = None  # Interface 2 + usage_page 10 (Best match for Attack Shark X11/X6/X3/R1)
@@ -197,6 +296,8 @@ def find_device_path() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     for d in hid.enumerate():
         vid = d['vendor_id']
         pid = d['product_id']
+        if (vid, pid) in PULSAR_ACTIVE_DEVICES and _pulsar_protocol_ok.get((vid, pid), True):
+            continue  # Handled by the active Pulsar protocol in poll_loop
         if vid in SUPPORTED_VIDS:
             prod_string = str(d.get('product_string', '')).lower()
             # Ignore keyboards, microphones, and audio peripherals sharing the same VID
